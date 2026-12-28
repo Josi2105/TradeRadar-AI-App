@@ -1,0 +1,185 @@
+name: TradeRadar-AI Telegram
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      test_only:
+        description: 'Nur Telegram-Test senden (ohne Markt-Scan)'
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: traderadar-telegram
+  cancel-in-progress: false
+jobs:
+  radar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Letzten Scanstatus laden
+        if: github.event_name == 'schedule' || inputs.test_only == false
+        uses: actions/cache/restore@v4
+        with:
+          path: radar-state.json
+          key: traderadar-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: traderadar-state-v1-
+      - name: Telegram und Marktscan
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN || secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || secrets.CHAT_ID }}
+          TD_KEY: ${{ secrets.TWELVE_DATA_API_KEY || secrets.TWELVE_DATA_KEY || secrets.TWELVEDATA_API_KEY || secrets.TD_API_KEY || secrets.TD_KEY }}
+          FH_KEY: ${{ secrets.FINNHUB_API_KEY || secrets.FINNHUB_KEY || secrets.FH_API_KEY || secrets.FH_KEY }}
+          TEST_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.test_only == true }}
+          MANUAL_RUN: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          node <<'RADAR_JS'
+          const fs = require('node:fs/promises');
+          const env = process.env;
+          const fmt = n => n.toLocaleString('de-AT', {maximumFractionDigits:2});
+          const sleep = ms => new Promise(resolve => setTimeout(resolve, env.RADAR_SELFTEST === '1' ? 0 : ms));
+          const stateFile = 'radar-state.json';
+          let baseline = {};
+          function analyze(name,kind,p,date){if(p.length<60||p.some(x=>!Number.isFinite(x)||x<=0))throw Error('Mindestens 60 gültige positive Tageskurse erforderlich.');let last=p.at(-1),avg=n=>p.slice(-n).reduce((a,b)=>a+b,0)/n,ret=p.slice(-21).slice(1).map((v,i)=>Math.log(v/p.slice(-21)[i])),m=ret.reduce((a,b)=>a+b,0)/ret.length,vol=Math.sqrt(ret.reduce((a,b)=>a+(b-m)**2,0)/ret.length)*Math.sqrt(kind==='Krypto'?365:252)*100, momentum=(last/p.at(-21)-1)*100,high=Math.max(...p.slice(-21,-1)),score=Math.round(Math.max(0,Math.min(100,50+(last>avg(20)?15:-15)+(avg(20)>avg(50)?15:-15)+Math.max(-15,Math.min(15,momentum))+ (last>=high?5:0))));let risk=vol<25?'Ausgewogen':vol<60?'Offensiv':'Sehr offensiv';let changes=p.slice(-15).slice(1).map((v,i)=>v-p.slice(-15)[i]),up=changes.reduce((a,b)=>a+Math.max(0,b),0),down=changes.reduce((a,b)=>a+Math.max(0,-b),0),rsi=up+down?100*up/(up+down):50;let d=last*vol/100/Math.sqrt(kind==='Krypto'?365:252)*2;return {downturn:last<avg(5)&&last<p.at(-6)&&p.at(-6)>p.slice(-25,-5).reduce((a,b)=>a+b,0)/20, distance:100*(last/avg(20)-1), turn:last>avg(5)&&p.at(-6)<p.slice(-25,-5).reduce((a,b)=>a+b,0)/20&&last>p.at(-6)&&rsi<65,name,kind,last,date,score,risk,vol,momentum,rsi,scenario:d>0&&d<last?{stop:last-d,target:last+2*d}:null,near:last>=high*.97&&last<high,breakout:last>=high}}
+          function rank(r){r.technical=r.score;let c=r.consensus;let fresh=c&&Number.isFinite(Date.parse(c.period))&&Date.parse(c.period)<=Date.now()&&Date.now()-Date.parse(c.period)<100*86400000;let base=fresh?0.75*r.technical+0.25*c.positive:r.technical;let penalty=r.rsi>=80?30:r.rsi>=70?18:r.rsi>=65?5:0;r.score=Math.round(Math.max(0,Math.min(100,base-penalty)));r.signal=r.rsi>=70?'🟠 Überkauft – Rückschlagrisiko':r.near&&r.momentum>0?'🔵 Möglicher Kursausbruch':r.turn?'🔵 Mögliche Trendwende':r.breakout&&r.momentum>0?'🟢 Ausbruch – Einstieg prüfen':r.score>=70?'🟡 Positiver Trend – beobachten':r.score<40?'🔴 Schwaches Trendsignal':'🟡 Beobachten';}
+
+          function chance(r){const clamp=x=>Math.round(Math.max(0,Math.min(100,x)));const heat=Math.max(0,r.momentum-12)*1.5+Math.max(0,r.rsi-65)*1.5+Math.max(0,r.distance-7);const c=r.consensus;const fresh=c&&Date.now()-Date.parse(c.period)>=0&&Date.now()-Date.parse(c.period)<100*86400000;const trend=r.turn?24:r.near&&r.momentum>0?22:r.breakout&&r.momentum>0?16:0;const broker=fresh?(c.positive-50)*0.24+Math.max(-5,Math.min(5,(c.change||0)*0.5)):0;const volume=Number.isFinite(r.volumeRatio)?Math.max(-5,Math.min(10,(r.volumeRatio-1)*10)):0;const momentum=r.momentum>0&&r.momentum<=12?8:0;const risk=Math.max(0,r.vol-25)*0.2; r.entry=clamp(48+trend+ (r.rsi>=45&&r.rsi<=65?12:0)-heat-risk-(r.downturn?30:0)-(r.momentum<0&&!r.turn?15:0));r.chance=clamp(32+trend+broker+volume+momentum-heat-risk-(r.downturn?30:0));r.category=r.downturn||heat>=20?'Vorsicht':r.turn?'Trendwende-Kandidaten':r.near&&r.momentum>0?'Kurz vor dem Ausbruch':r.chance>=75&&r.entry>=65?'Top-Chancen':r.chance>=55?'Chancen im Aufbau':'Beobachten';if(r.downturn)r.signal='🔴 Mögliche Trendwende nach unten';else if(heat>=20)r.signal='🟠 Stark gestiegen – Rückschlagrisiko';else if(r.turn)r.signal='🔵 Mögliche Trendwende nach oben';r.reason=`Basis 32 · Trendsignal ${fmt(trend)} · Analysten ${fresh?fmt(broker):'nicht verfügbar/aktuell'} · Volumen ${Number.isFinite(r.volumeRatio)?fmt(volume):'nicht verfügbar'} · Momentum ${momentum} · Abschläge ${fmt(heat+risk+(r.downturn?30:0))} Punkte.`;let old=baseline[r.kind+':'+r.name];r.delta=old&&old.date<r.date?r.chance-old.chance:null;r.changeLabel=!old?'Erster Vergleichswert':old.date>=r.date?'Keine neueren Tagesdaten':r.chance>=70&&old.chance<70?'🆕 Neue Chance (Schwelle 70)':r.delta>=8?'📈 Chance nimmt zu':r.delta<=-8?'📉 Chance verliert an Stärke':'Signal weitgehend unverändert';}
+
+          function addVolume(r,p){let v=p.slice(-21).map(x=>Number(x.volume));if(v.length===21&&v.every(x=>Number.isFinite(x)&&x>0))r.volumeRatio=v.at(-1)/(v.slice(0,-1).reduce((a,b)=>a+b,0)/20);}
+
+          const universe='AAPL MSFT NVDA AMZN GOOGL META TSLA AVGO AMD NFLX ORCL CRM ADBE INTC QCOM MU ARM AMAT LRCX KLAC PANW CRWD NOW PLTR IBM JPM BAC GS MS V MA WMT COST HD LOW KO PEP MCD NKE DIS XOM CVX COP CAT DE GE HON UNH LLY JNJ ABBV'.split(' ').map(s=>[s,'Aktie']).concat('SPY QQQ IWM DIA VTI'.split(' ').map(s=>[s,'ETF']));
+          const extra='SAP ASML NVO SHEL AZN SNY TM BABA'.split(' ').map(s=>[s,'Aktie']).concat('GLD SLV USO DBA'.split(' ').map(s=>[s,'ETF']));
+
+          const threshold = 70;
+          const entryThreshold = 65;
+          const crypto = [['bitcoin','Bitcoin'],['ethereum','Ethereum'],['solana','Solana']];
+          const age = date => (Date.now() - Date.parse(date))/86400000;
+          async function getJSON(url, options = {}) {
+            let res;
+            try { res = await fetch(url, {...options, signal: AbortSignal.timeout(20000)}); }
+            catch { throw Error('Verbindung zum Anbieter fehlgeschlagen'); }
+            if (!res.ok) throw Error('HTTP '+res.status);
+            const j = await res.json();
+            if (j.status === 'error' || j.error || j.ok === false) throw Error('Anbieter meldet Fehler');
+            return j;
+          }
+          async function telegram(text) {
+            await getJSON('https://api.telegram.org/bot'+env.BOT_TOKEN+'/sendMessage', {
+              method:'POST', headers:{'Content-Type':'application/json'},
+              body:JSON.stringify({chat_id:env.CHAT_ID,text})
+            });
+          }
+          function score(r) {
+            if (!Number.isFinite(age(r.date)) || age(r.date)<-1 || age(r.date)>(r.kind==='Krypto'?3:7)) throw Error('Kurse nicht aktuell');
+            rank(r); chance(r); return r;
+          }
+          async function stock(symbol,kind) {
+            const q = new URLSearchParams({symbol,interval:'1day',outputsize:'100',apikey:env.TD_KEY});
+            const j = await getJSON('https://api.twelvedata.com/time_series?'+q);
+            const today = new Date().toISOString().slice(0,10);
+            const p = j.values.filter(x=>x.datetime<today).sort((a,b)=>a.datetime.localeCompare(b.datetime));
+            const r = analyze(symbol,kind,p.map(x=>Number(x.close)),p.at(-1)?.datetime);
+            addVolume(r,p); r.currency=j.meta?.currency||'';
+            if(env.FH_KEY && kind==='Aktie') {
+              try {
+                const q = new URLSearchParams({symbol,token:env.FH_KEY});
+                const a = await getJSON('https://finnhub.io/api/v1/stock/recommendation?'+q);
+                const data = a.slice().sort((a,b)=>b.period.localeCompare(a.period));
+                const parse = v => {
+                  const c = ['strongBuy','buy','hold','sell','strongSell'].map(k=>Number(v[k]));
+                  const total=c.reduce((a,b)=>a+b,0);
+                  if (!total || c.some(x=>!Number.isInteger(x)||x<0)) throw Error('Ungültiger Konsens');
+                  return {positive:100*(c[0]+c[1])/total,total,period:v.period,counts:c};
+                };
+                r.consensus=parse(data[0]);
+                if(data[1]) {try {r.consensus.change=r.consensus.positive-parse(data[1]).positive;} catch {}}
+              } catch { r.analystError=true; }
+            }
+            return score(r);
+          }
+          async function coin(id,name) {
+            const j = await getJSON('https://api.coingecko.com/api/v3/coins/'+id+'/market_chart?vs_currency=eur&days=90&interval=daily');
+            const p=j.prices.slice(0,-1);
+            const r=analyze(name,'Krypto',p.map(x=>x[1]),new Date(p.at(-1)[0]).toISOString().slice(0,10));
+            r.currency='EUR'; return score(r);
+          }
+          function qualifies(r, old) {
+            if(r.chance<threshold || r.entry<entryThreshold || r.category==='Vorsicht') return false;
+            if(!old) return true;
+            if(r.date<=old.date) return false;
+            return old.chance<threshold || old.entry<entryThreshold || old.category==='Vorsicht' || r.chance-old.chance>=8;
+          }
+          function message(r) {
+            let lines=[r.name+' · '+r.kind, 'Chance '+r.chance+'/100 | Einstieg '+r.entry+'/100',
+              r.category+' | Risiko: '+r.risk,
+              'Kurs '+fmt(r.last)+' '+r.currency+' · Datenstand '+r.date,
+              r.consensus?'Analysten: '+fmt(r.consensus.positive)+' % positiv ('+r.consensus.period+')':'Analysten: nicht verfügbar'];
+            if(r.delta!=null) lines.push('Chance zum letzten Scan: '+(r.delta>0?'+':'')+r.delta+' Punkte');
+            return lines.join('\n');
+          }
+          async function main() {
+            if(!env.BOT_TOKEN || !env.CHAT_ID) throw Error('Telegram-Secrets fehlen.');
+            if(env.TEST_ONLY==='true') {
+              await telegram('✅ TradeRadar-AI: Telegram-Test erfolgreich. Der tägliche Marktscan ist eingerichtet, sofern der Workflow aktiv ist.');
+              console.log('Telegram-Test erfolgreich. Keine Marktanalyse ausgeführt.'); return;
+            }
+            try { baseline=JSON.parse(await fs.readFile(stateFile,'utf8')); }
+            catch(e) { if(e.code!=='ENOENT') throw Error('Gespeicherter Scanstatus nicht lesbar'); }
+            const assets=env.TD_KEY?universe.concat(extra):[];
+            const result=[]; let errors=0, analystErrors=0;
+            let stockOk=0, coinOk=0;
+            for(const [symbol,kind] of assets) {
+              try {const r=await stock(symbol,kind);result.push(r);stockOk++;if(r.analystError)analystErrors++;}
+              catch(e){errors++; console.log(symbol+': '+e.message);}
+              await sleep(10000);
+            }
+            for(const [id,name] of crypto) {
+              try {result.push(await coin(id,name));coinOk++;}
+              catch(e){errors++; console.log(name+': '+e.message);}
+              await sleep(3000);
+            }
+            const coverage='Abdeckung: '+stockOk+'/'+assets.length+' Aktien/ETFs, '+coinOk+'/'+crypto.length+' Krypto; '+errors+' Kursfehler'+(env.FH_KEY?', '+analystErrors+' Analystenfehler':'')+'.'+(!env.TD_KEY?' Twelve-Data-Schlüssel fehlt: nur Krypto.':'')+(!env.FH_KEY?' Finnhub-Schlüssel fehlt: ohne Analystendaten.':'');
+            if(!result.length) {
+              await telegram('⚠️ TradeRadar-AI: Keine auswertbaren Kurse. '+coverage);
+              throw Error('Alle Kursabrufe fehlgeschlagen.');
+            }
+            const alerts=result.filter(r=>qualifies(r,baseline[r.kind+':'+r.name])).sort((a,b)=>b.chance-a.chance||b.entry-a.entry);
+            const strongest=alerts.slice(0,8);
+            if(strongest.length) {
+              await telegram('🔔 TradeRadar-AI | Neue oder stärkere Signale\n\n'+strongest.map(message).join('\n\n')+
+                (alerts.length>strongest.length?'\n\nWeitere qualifizierte Signale: '+(alerts.length-strongest.length):'')+
+                '\n\n'+coverage+'\nTagesdaten, kein Echtzeit-Alarm. Scores sind Modellwerte, keine Gewinnwahrscheinlichkeit oder Kaufempfehlung.');
+            } else if(env.MANUAL_RUN==='true' || errors>0 && (errors >= (assets.length+crypto.length)/2)) {
+              await telegram('TradeRadar-AI: Keine neuen qualifizierten Signale. '+coverage+'\nTagesdaten; Kriterien: Chance ≥70, Einstieg ≥65, keine Vorsicht-Kategorie.');
+            }
+            const next={...baseline};
+            for(const r of result) {
+              const k=r.kind+':'+r.name;
+              if(!next[k]||r.date>next[k].date)next[k]={date:r.date,chance:r.chance,entry:r.entry,category:r.category};
+            }
+            await fs.writeFile(stateFile,JSON.stringify(next));
+            console.log(coverage+' Neue Signale: '+alerts.length);
+          }
+          if(env.RADAR_SELFTEST==='1') {
+            const assert=require('node:assert/strict');
+            const date=new Date(Date.now()-86400000).toISOString().slice(0,10);
+            const r={date,chance:75,entry:70,category:'Trendwende-Kandidaten'};
+            assert(qualifies(r,undefined)); assert(!qualifies(r,{...r}));
+            assert(qualifies(r,{...r,date:'2020-01-01',chance:62}));
+            assert(!qualifies({...r,entry:50},undefined));
+            assert(!qualifies({...r,category:'Vorsicht'},undefined));
+            const prices=Array.from({length:90},(_,i)=>100+i*0.1+Math.sin(i)*0.4);
+            const row=score(analyze('TEST','Aktie',prices,date));
+            assert(Number.isFinite(row.chance)&&row.chance>=0&&row.chance<=100);
+            assert(Number.isFinite(row.entry)&&row.entry>=0&&row.entry<=100);
+            assert.equal(universe.length+extra.length,68);
+            console.log('Offline-Tests erfolgreich.');
+          } else main().catch(e=>{ console.error('TradeRadar: '+e.message);process.exitCode=1; });
+          RADAR_JS
+      - name: Scanstatus speichern
+        if: github.event_name == 'schedule' || inputs.test_only == false
+        uses: actions/cache/save@v4
+        with:
+          path: radar-state.json
+          key: traderadar-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
