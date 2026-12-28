@@ -1,1 +1,22 @@
+name: TradeRadar Telegram Test
 
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  telegram-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Telegram Testnachricht
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          curl --fail --silent --show-error \
+            --request POST \
+            "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${CHAT_ID}" \
+            --data-urlencode "text=TradeRadar AI: Telegram-Verbindung erfolgreich!" \
+            --output /dev/null
