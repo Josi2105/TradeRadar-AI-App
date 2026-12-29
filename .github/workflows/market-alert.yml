@@ -247,19 +247,47 @@ jobs:
           const crypto = [['bitcoin','Bitcoin'],['ethereum','Ethereum'],['solana','Solana']];
           const age = date => (Date.now() - Date.parse(date))/86400000;
           async function getJSON(url, options = {}) {
-            let res;
-            try { res = await fetch(url, {...options, signal: AbortSignal.timeout(20000)}); }
-            catch { throw Error('Verbindung zum Anbieter fehlgeschlagen'); }
-            if (!res.ok) throw Error('HTTP '+res.status);
-            const j = await res.json();
-            if (j.status === 'error' || j.error || j.ok === false) throw Error('Anbieter meldet Fehler');
+            const provider=new URL(url).hostname;
+            let res,j;
+            try {
+              res=await fetch(url,{...options,signal:AbortSignal.timeout(20000)});
+              if(res.ok)j=await res.json();
+            } catch {throw Error(provider+': Verbindung oder Antwort fehlgeschlagen');}
+            if(!res.ok)throw Error(provider+': HTTP '+res.status);
+            if(j.status==='error'||j.error||j.ok===false)throw Error(provider+': Anbieter meldet Fehler');
             return j;
           }
-          async function telegram(text) {
-            await getJSON('https://api.telegram.org/bot'+env.BOT_TOKEN+'/sendMessage', {
-              method:'POST', headers:{'Content-Type':'application/json'},
-              body:JSON.stringify({chat_id:env.CHAT_ID,text})
-            });
+          // Netzfehler, vorübergehende Serverfehler und 429 begrenzt wiederholen.
+          // Keine Secrets, Rohantworten oder Bot-URLs im Protokoll ausgeben.
+          async function telegram(text,request=fetch,pause=sleep) {
+            for(let attempt=1;attempt<=3;attempt++){
+              let r,j,networkFailure=false;
+              console.log('Telegram-Versand: Versuch '+attempt+'/3');
+              try {
+                r=await request('https://api.telegram.org/bot'+env.BOT_TOKEN+'/sendMessage',{
+                  method:'POST',headers:{'Content-Type':'application/json'},
+                  body:JSON.stringify({chat_id:env.CHAT_ID,text,link_preview_options:{is_disabled:true}}),
+                  signal:AbortSignal.timeout(30000)
+                });
+                j=await r.json();
+              }catch{networkFailure=true;}
+              if(r?.ok&&j?.ok===true){
+                console.log('Telegram-Versand bestätigt.');
+                return;
+              }
+              const code=Number(j?.error_code)||r?.status||0;
+              const retryable=code===429||code>=500||code===408||(networkFailure&&(!code||code===200));
+              const reason=code&&code!==200?'HTTP '+code:networkFailure?'Verbindung oder Antwort fehlgeschlagen':'Unbestätigte API-Antwort';
+              if(!retryable||attempt===3)throw Error('Telegram-Versand: '+reason+' (Versuch '+attempt+'/3)');
+              let wait=attempt===1?3000:8000;
+              if(code===429){
+                const after=Number(j?.parameters?.retry_after)||0;
+                if(after>60)throw Error('Telegram-Versand: Rate-Limit, Wartezeit über 60 Sekunden.');
+                wait=Math.max(wait,Math.ceil(after*1000)+1000);
+              }
+              console.log('Telegram vorübergehend nicht erreichbar: '+reason+'. Neuer Versuch folgt.');
+              await pause(wait);
+            }
           }
           function score(r) {
             if (!Number.isFinite(age(r.date)) || age(r.date)<-1 || age(r.date)>(r.kind==='Krypto'?3:7)) throw Error('Kurse nicht aktuell');
@@ -360,6 +388,8 @@ jobs:
             }
             const alerts=result.filter(r=>qualifies(r,baseline[r.kind+':'+r.name])).sort((a,b)=>b.chance-a.chance||b.entry-a.entry);
             const strongest=alerts.slice(0,8);
+            console.log('Marktscan abgeschlossen: '+coverage+' Neue Signale: '+alerts.length);
+            console.log('Nachrichtenfeeds erreichbar: '+news.statuses.filter(x=>x.ok).length+'/4; zugeordnete Ereignisse: '+events.length);
             const status=shouldSendStatus({morning:env.MORNING_RUN==='true',manual:env.MANUAL_RUN==='true',errors,analystErrors,hasTD:!!env.TD_KEY,hasFH:!!env.FH_KEY});
             const newsWarning=news.statuses.filter(x=>x.ok).length!==4;
             const warning=errors>0||analystErrors>0||!env.TD_KEY||!env.FH_KEY||newsWarning;
@@ -436,7 +466,21 @@ jobs:
             assert(stockCutoff(new Date('2026-12-29T22:17:00Z')).includeToday);
             assert(stockCutoff(new Date('2026-07-29T22:17:00Z')).includeToday);
             assert(marketSummary([row]).includes('Beobachtungsliste') || row.category==='Vorsicht');
-            console.log('Offline-Tests erfolgreich.');
+            (async()=>{
+              let calls=0;
+              const failedFirst=async()=>{if(++calls===1)throw Error('Simulierter Verbindungsfehler');return {ok:true,status:200,json:async()=>({ok:true})};};
+              await telegram('Offline-Test',failedFirst,async()=>{});assert.equal(calls,2);
+              let rateCalls=0,delays=[];
+              await telegram('Offline-Test',async()=>++rateCalls===1?{ok:false,status:429,json:async()=>({ok:false,error_code:429,parameters:{retry_after:5}})}:{ok:true,status:200,json:async()=>({ok:true})},async ms=>delays.push(ms));
+              assert.equal(rateCalls,2);assert(delays[0]>=5000);
+              let badCalls=0;
+              await assert.rejects(telegram('Offline-Test',async()=>{badCalls++;return {ok:false,status:400,json:async()=>({ok:false,error_code:400})};},async()=>{}),/HTTP 400/);
+              assert.equal(badCalls,1);
+              let downCalls=0;
+              await assert.rejects(telegram('Offline-Test',async()=>{downCalls++;throw Error('Simulierter Dauerfehler');},async()=>{}),/Versuch 3\/3/);
+              assert.equal(downCalls,3);
+              console.log('Offline-Tests erfolgreich.');
+            })().catch(e=>{console.error(e.message);process.exitCode=1;});
           } else main().catch(e=>{ console.error('TradeRadar: '+e.message);process.exitCode=1; });
           RADAR_JS
       - name: Scanstatus speichern
@@ -458,7 +502,7 @@ jobs:
             if(!e.BOT_TOKEN||!e.CHAT_ID) throw Error('Telegram-Secrets fehlen');
             const r=await fetch('https://api.telegram.org/bot'+e.BOT_TOKEN+'/sendMessage',{
               method:'POST',headers:{'Content-Type':'application/json'},
-              body:JSON.stringify({chat_id:e.CHAT_ID,text:'⚠️ TradeRadar-AI: Technischer Fehler beim Workflow. Bitte GitHub-Protokoll prüfen: '+e.RUN_URL}),
+              body:JSON.stringify({chat_id:e.CHAT_ID,text:'⚠️ TradeRadar-AI: Technischer Fehler beim Workflow. Bitte GitHub-Protokoll prüfen: '+e.RUN_URL,link_preview_options:{is_disabled:true}}),
               signal:AbortSignal.timeout(20000)
             });
             if(!r.ok||!(await r.json()).ok) throw Error('Fehlermeldung nicht zustellbar');
