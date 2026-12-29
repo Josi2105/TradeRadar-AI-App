@@ -17,7 +17,7 @@ concurrency:
 jobs:
   radar:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Letzten Scanstatus laden
         if: github.event_name == 'schedule' || inputs.test_only == false
@@ -26,6 +26,76 @@ jobs:
           path: radar-state.json
           key: traderadar-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: traderadar-state-v1-
+      - name: Öffentliche Nachrichtenfeeds lesen
+        continue-on-error: true
+        if: github.event_name == 'schedule' || inputs.test_only == false
+        run: |
+          python3 <<'NEWS_PY'
+          import json, datetime as dt, email.utils, urllib.request, urllib.parse, xml.etree.ElementTree as ET
+          feeds = [
+              ('DER AKTIONÄR', 'https://www.deraktionaer.de/aktionaer-news.rss', 'deraktionaer.de'),
+              ('wallstreetONLINE Analysen', 'https://www.wallstreet-online.de/rss/nachrichten-analysen.xml', 'wallstreet-online.de'),
+              ('wallstreetONLINE Ad-hoc', 'https://www.wallstreet-online.de/rss/nachrichten-ad-hocs.xml', 'wallstreet-online.de'),
+              ('wallstreetONLINE Unternehmen', 'https://www.wallstreet-online.de/rss/nachrichten-unternehmen.xml', 'wallstreet-online.de'),
+          ]
+          now=dt.datetime.now(dt.timezone.utc)
+          def allowed(url, domain):
+              p=urllib.parse.urlsplit(url)
+              return p.scheme=='https' and (p.hostname==domain or p.hostname=='www.'+domain) and not p.username and not p.password
+          def field(el, names):
+              for k in el:
+                  if k.tag.rsplit('}',1)[-1].lower() in names:
+                      s=(k.text or k.get('href') or '').strip()
+                      if s: return s
+              return ''
+          def date_value(s):
+              try: d=email.utils.parsedate_to_datetime(s)
+              except Exception:
+                  try: d=dt.datetime.fromisoformat(s.replace('Z','+00:00'))
+                  except Exception: return None
+              return d.astimezone(dt.timezone.utc) if d and d.tzinfo else None
+          def parse_feed(body, source, domain):
+              root=ET.fromstring(body)
+              if root.tag.rsplit('}',1)[-1].lower() not in ('rss','feed','rdf'): raise ValueError('Kein RSS/Atom')
+              out=[]; structurally_valid=0
+              items=[x for x in root.iter() if x.tag.rsplit('}',1)[-1].lower() in ('item','entry')]
+              for el in items[:150]:
+                  title=' '.join(field(el,{'title'}).split())[:500]
+                  url=field(el,{'link'})
+                  if url and url.startswith('/'): url='https://www.'+domain+url
+                  if url.startswith('http://'): url='https://'+url[7:]
+                  published=date_value(field(el,{'pubdate','published','updated','date'}))
+                  if not title or not published or not allowed(url,domain) or len(url)>350: continue
+                  structurally_valid+=1
+                  if not dt.timedelta(minutes=-10)<=now-published<=dt.timedelta(hours=72): continue
+                  p=urllib.parse.urlsplit(url)
+                  url=urllib.parse.urlunsplit((p.scheme,p.netloc,p.path,urllib.parse.urlencode([(k,v) for k,v in urllib.parse.parse_qsl(p.query) if not k.startswith('utm_')]),''))
+                  out.append(dict(source=source,title=title,url=url,date=published.isoformat()))
+              if items and not structurally_valid:
+                  raise ValueError('Keine lesbaren Einträge mit Zeitstempel und Originallink')
+              return out
+          articles=[]; statuses=[]
+          for source,url,domain in feeds:
+              try:
+                  req=urllib.request.Request(url,headers={'User-Agent':'TradeRadar-AI/1.0 (personal RSS reader)','Accept':'application/rss+xml, application/atom+xml, application/xml, text/xml'})
+                  with urllib.request.urlopen(req,timeout=12) as res:
+                      if not allowed(res.geturl(),domain): raise ValueError('Unerwartete Weiterleitung')
+                      raw=res.read(2_000_001)
+                  if len(raw)>2_000_000: raise ValueError('Feed zu gross')
+                  if b'<!DOCTYPE' in raw.upper() or b'<!ENTITY' in raw.upper(): raise ValueError('Unzulässige XML-Deklaration')
+                  rows=parse_feed(raw,source,domain)
+                  articles.extend(rows)
+                  statuses.append(dict(source=source,ok=True,count=len(rows)))
+              except Exception as e:
+                  print(source+': Feed nicht verfügbar ('+type(e).__name__+')')
+                  statuses.append(dict(source=source,ok=False,count=0))
+          dedup={}
+          for a in sorted(articles,key=lambda x:x['date'],reverse=True):
+              dedup.setdefault(a['url'],a)
+          with open('radar-news.json','w',encoding='utf-8') as f:
+              json.dump(dict(articles=list(dedup.values()),statuses=statuses),f,ensure_ascii=False)
+          print('Nachrichtenfeeds: '+str(sum(x['ok'] for x in statuses))+'/'+str(len(feeds))+' erreichbar; '+str(len(dedup))+' aktuelle Links.')
+          NEWS_PY
       - name: Telegram und Marktscan
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN || secrets.BOT_TOKEN }}
@@ -53,6 +123,125 @@ jobs:
           const universe='AAPL MSFT NVDA AMZN GOOGL META TSLA AVGO AMD NFLX ORCL CRM ADBE INTC QCOM MU ARM AMAT LRCX KLAC PANW CRWD NOW PLTR IBM JPM BAC GS MS V MA WMT COST HD LOW KO PEP MCD NKE DIS XOM CVX COP CAT DE GE HON UNH LLY JNJ ABBV'.split(' ').map(s=>[s,'Aktie']).concat('SPY QQQ IWM DIA VTI'.split(' ').map(s=>[s,'ETF']));
           const extra='SAP ASML NVO SHEL AZN SNY TM BABA'.split(' ').map(s=>[s,'Aktie']).concat('GLD SLV USO DBA'.split(' ').map(s=>[s,'ETF']));
 
+
+          // Internationale Unternehmen: US-Börsennotierung, meist USD. Region bezeichnet
+          // Herkunft/Geschäftsschwerpunkt, nicht den Börsenplatz. Kein kostenpflichtiger Marktzugang.
+          const international = [
+            ['NVS','Aktie','Europa','Novartis'],['UBS','Aktie','Europa','UBS'],['DB','Aktie','Europa','Deutsche Bank'],
+            ['ING','Aktie','Europa','ING Group|ING-Aktie'],['BCS','Aktie','Europa','Barclays'],['HSBC','Aktie','Europa','HSBC'],
+            ['BP','Aktie','Europa','BP-Aktie|BP Aktie|British Petroleum'],['TTE','Aktie','Europa','TotalEnergies'],
+            ['RACE','Aktie','Europa','Ferrari'],['NOK','Aktie','Europa','Nokia'],['ERIC','Aktie','Europa','Ericsson'],
+            ['PHG','Aktie','Europa','Philips'],['BNTX','Aktie','Europa','BioNTech'],['RYAAY','Aktie','Europa','Ryanair'],
+            ['GSK','Aktie','Europa','GlaxoSmithKline|GSK'],['UL','Aktie','Europa','Unilever'],['SAN','Aktie','Europa','Banco Santander|Santander'],
+            ['TSM','Aktie','Asien','TSMC|Taiwan Semiconductor'],['SONY','Aktie','Asien','Sony'],['HMC','Aktie','Asien','Honda'],
+            ['NTES','Aktie','Asien','NetEase'],['JD','Aktie','Asien','JD.com'],['BIDU','Aktie','Asien','Baidu'],
+            ['PDD','Aktie','Asien','PDD Holdings|Pinduoduo|Temu'],['SE','Aktie','Asien','Sea Limited|Sea-Aktie'],
+            ['INFY','Aktie','Asien','Infosys'],['WIT','Aktie','Asien','Wipro'],['HDB','Aktie','Asien','HDFC Bank'],
+            ['IBN','Aktie','Asien','ICICI Bank'],['SMFG','Aktie','Asien','Sumitomo Mitsui'],['MUFG','Aktie','Asien','Mitsubishi UFJ'],
+            ['MFG','Aktie','Asien','Mizuho'],['NMR','Aktie','Asien','Nomura'],['TAK','Aktie','Asien','Takeda'],
+            ['KB','Aktie','Asien','KB Financial'],['SKM','Aktie','Asien','SK Telecom'],
+            ['VGK','ETF','Europa','Vanguard FTSE Europe'],['EWJ','ETF','Asien','iShares MSCI Japan'],
+            ['MCHI','ETF','Asien','iShares MSCI China'],['EWY','ETF','Asien','iShares MSCI South Korea'],
+            ['INDA','ETF','Asien','iShares MSCI India'],['EWT','ETF','Asien','iShares MSCI Taiwan']
+          ];
+          // Kandidaten ausserhalb der Stamm-Liste: nur bei relevantem Nachrichtenereignis Kursabruf.
+          const discovery = [
+            ['BBVA','Aktie','Europa','BBVA|Banco Bilbao Vizcaya'],['IHG','Aktie','Europa','InterContinental Hotels'],
+            ['BTI','Aktie','Europa','British American Tobacco'],['STLA','Aktie','Europa','Stellantis'],
+            ['AEG','Aktie','Europa','Aegon'],['CRH','Aktie','Europa','CRH-Aktie|CRH Aktie'],['CCEP','Aktie','Europa','Coca-Cola Europacific'],
+            ['AER','Aktie','Europa','AerCap'],['NIO','Aktie','Asien','Nio-Aktie|Nio Aktie|NIO'],
+            ['XPEV','Aktie','Asien','XPeng'],['LI','Aktie','Asien','Li Auto'],['BILI','Aktie','Asien','Bilibili'],
+            ['YMM','Aktie','Asien','Full Truck Alliance'],['ZTO','Aktie','Asien','ZTO Express'],
+            ['KT','Aktie','Asien','KT Corp'],['PKX','Aktie','Asien','POSCO'],['KEP','Aktie','Asien','Korea Electric Power'],
+            ['LPL','Aktie','Asien','LG Display'],['GRAB','Aktie','Asien','Grab Holdings'],['TLK','Aktie','Asien','Telkom Indonesia']
+          ];
+          // Nur Nachrichten: keine fingierten Kurse und keine Annahme eines bezahlten Datenzugangs.
+          const newsOnly = [
+            ['AT:Erste Group','News','Österreich','Erste Group|Erste Bank'],['AT:OMV','News','Österreich','OMV'],
+            ['AT:voestalpine','News','Österreich','voestalpine'],['AT:Verbund','News','Österreich','Verbund-Aktie|Verbund Aktie|Verbund AG'],
+            ['AT:Raiffeisen Bank International','News','Österreich','Raiffeisen Bank International|RBI-Aktie'],
+            ['AT:Wienerberger','News','Österreich','Wienerberger'],['AT:Andritz','News','Österreich','Andritz'],
+            ['EU:Rheinmetall','News','Europa','Rheinmetall'],['EU:Siemens','News','Europa','Siemens'],
+            ['EU:Allianz','News','Europa','Allianz-Aktie|Allianz Aktie|Allianz SE'],
+            ['EU:Airbus','News','Europa','Airbus'],['EU:LVMH','News','Europa','LVMH|Louis Vuitton'],
+            ['EU:Nestlé','News','Europa','Nestlé|Nestle'],['EU:Schneider Electric','News','Europa','Schneider Electric'],
+            ['EU:Adidas','News','Europa','Adidas'],['AS:BYD','News','Asien','BYD'],['AS:Samsung','News','Asien','Samsung Electronics|Samsung'],
+            ['AS:Tencent','News','Asien','Tencent'],['AS:Xiaomi','News','Asien','Xiaomi'],['AS:Hyundai','News','Asien','Hyundai Motor|Hyundai-Aktie']
+          ];
+          const existingNames = {
+            AAPL:'Apple',MSFT:'Microsoft',NVDA:'Nvidia',AMZN:'Amazon',GOOGL:'Alphabet|Google',META:'Meta Platforms|Meta-Aktie',
+            TSLA:'Tesla',AVGO:'Broadcom',AMD:'AMD|Advanced Micro Devices',NFLX:'Netflix',ORCL:'Oracle',CRM:'Salesforce',ADBE:'Adobe',
+            INTC:'Intel',QCOM:'Qualcomm',MU:'Micron Technology|Micron-Aktie',ARM:'Arm Holdings|Arm-Aktie',AMAT:'Applied Materials',
+            LRCX:'Lam Research',KLAC:'KLA Corporation|KLA-Aktie',PANW:'Palo Alto Networks',CRWD:'CrowdStrike',NOW:'ServiceNow',
+            PLTR:'Palantir',IBM:'IBM',JPM:'JPMorgan|JP Morgan',BAC:'Bank of America',GS:'Goldman Sachs',MS:'Morgan Stanley',
+            V:'Visa-Aktie|Visa Aktie',MA:'Mastercard',WMT:'Walmart',COST:'Costco',HD:'Home Depot',LOW:'Lowe’s|Lowes',
+            KO:'Coca-Cola',PEP:'PepsiCo',MCD:'McDonald',NKE:'Nike',DIS:'Disney',XOM:'ExxonMobil|Exxon',CVX:'Chevron',
+            COP:'ConocoPhillips',CAT:'Caterpillar',DE:'John Deere|Deere-Aktie',GE:'GE Aerospace|General Electric',
+            HON:'Honeywell',UNH:'UnitedHealth',LLY:'Eli Lilly',JNJ:'Johnson & Johnson',ABBV:'AbbVie',
+            SAP:'SAP',ASML:'ASML',NVO:'Novo Nordisk',SHEL:'Shell-Aktie|Shell Aktie|Shell plc',AZN:'AstraZeneca',
+            SNY:'Sanofi',TM:'Toyota',BABA:'Alibaba'
+          };
+          const existingRegions={ARM:'Europa',SAP:'Europa',ASML:'Europa',NVO:'Europa',SHEL:'Europa',AZN:'Europa',SNY:'Europa',TM:'Asien',BABA:'Asien'};
+          const registered=universe.concat(extra).map(([s,k])=>[s,k,existingRegions[s]||'USA/sonstige',existingNames[s]||'']).concat(international);
+          const catalog=registered.concat(discovery,newsOnly,[['Bitcoin','Krypto','Krypto','Bitcoin'],['Ethereum','Krypto','Krypto','Ethereum'],['Solana','Krypto','Krypto','Solana']]);
+          const regionBySymbol=Object.fromEntries(catalog.map(([symbol,kind,region])=>[symbol,region]));
+          const maxDiscovery=4;
+          const norm=s=>String(s||'').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+          function hasPhrase(text,phrase){return (' '+norm(text)+' ').includes(' '+norm(phrase)+' ');}
+          const positive=['kaufempfehlung','hochgestuft','heraufgestuft','kursziel angehoben','gewinnprognose erhöht','prognose angehoben','übertrifft erwartungen','rekordgewinn','grossauftrag','großauftrag','zulassung erteilt','upgrade'];
+          const negative=['gewinnwarnung','verkaufsempfehlung','abgestuft','herabgestuft','kursziel gesenkt','prognose gesenkt','verfehlt erwartungen','insolvenz','rückruf','downgrade','betrugsvorwurf','klage'];
+          const neutral=['quartalszahlen','geschäftszahlen','bilanz','kursziel','analyst','übernahme','fusion','dividende','aktienrückkauf','liefervertrag','auftrag','studie','zulassung','regulierung','investition','prognose','gewinn','umsatz','ausbruch','trendwende'];
+          function classify(t) {
+            // Schlagwörter sind Hinweise, keine verifizierte Nachrichtenaussage oder Analystenempfehlung.
+            const p=positive.some(x=>hasPhrase(t,x)),n=negative.some(x=>hasPhrase(t,x));
+            return p&&n?'gemischt':p?'positives Stichwort':n?'negatives Stichwort':neutral.some(x=>hasPhrase(t,x))?'Ereignis/Analyse':null;
+          }
+          function relevantNews(articles) {
+            const out=[],seen=new Set();
+            for(const a of articles) {
+              const type=classify(a.title);
+              if(!type)continue;
+              for(const [symbol,kind,region,names] of catalog) {
+                if(!names||!names.split('|').some(x=>hasPhrase(a.title,x)))continue;
+                const id=require('node:crypto').createHash('sha256').update(symbol+'|'+norm(a.title)).digest('hex').slice(0,32);
+                if(seen.has(id))continue;
+                seen.add(id);out.push({symbol,kind,region,type,id,date:a.date,source:a.source,url:a.url});
+              }
+            }
+            return out.sort((a,b)=>b.date.localeCompare(a.date));
+          }
+          function newDiscovery(events) {
+            const candidates=new Set(discovery.map(r=>r[0]));
+            const chosen=[...new Set(events.filter(e=>candidates.has(e.symbol)).map(e=>e.symbol))].slice(0,maxDiscovery);
+            return chosen.map(s=>discovery.find(d=>d[0]===s));
+          }
+          async function readNews(){
+            try {
+              const n=JSON.parse(await fs.readFile('radar-news.json','utf8'));
+              if(!Array.isArray(n.articles)||!Array.isArray(n.statuses))throw Error();
+              return n;
+            }catch{return {articles:[],statuses:[]};}
+          }
+          function describeNews(events,symbol) {
+            const e=events.filter(x=>x.symbol===symbol);
+            if(!e.length)return 'keine zugeordneten aktuellen Hinweise';
+            const counts={};
+            for(const v of e) counts[v.type]=(counts[v.type]||0)+1;
+            return Object.entries(counts).map(([k,v])=>v+' '+k).join(', ');
+          }
+          function newsDigest(news,events,newEvents,result,chosen) {
+            const ok=news.statuses.filter(x=>x.ok).length;
+            const failed=news.statuses.filter(x=>!x.ok).map(x=>x.source);
+            const coverage='Nachrichtenfeeds: '+ok+'/4 erreichbar; '+(ok?events.length+' zugeordnete Ereignishinweise (72h).':'Nachrichten konnten nicht geprüft werden.')+(failed.length?' Fehler: '+failed.join(', ')+'.':'');
+            const selected=newEvents.slice(0,3);
+            const lines=selected.map(e=>{
+              const r=result.find(x=>x.name===e.symbol);
+              const name=e.kind==='News'?e.symbol.split(':').slice(1).join(':'):e.symbol;
+              return name+' · '+e.type+' · '+e.source+(e.kind==='News'?' · nur Nachrichten, keine Kursbewertung':chosen.some(x=>x[0]===e.symbol)?(r?' · neuer Kurskandidat':' · Kurs nicht verfügbar'):'')+'\n'+e.url;
+            });
+            return {text:coverage+(lines.length?'\nNeue Meldungen (Stichwortfilter, Original prüfen):\n'+lines.join('\n'):ok?'\nKeine neuen relevanten Meldungen im Filter.':'\nKeine Aussage zur Nachrichtenlage möglich.'),selected};
+          }
+
           const threshold = 70;
           const entryThreshold = 65;
           const crypto = [['bitcoin','Bitcoin'],['ethereum','Ethereum'],['solana','Solana']];
@@ -74,7 +263,7 @@ jobs:
           }
           function score(r) {
             if (!Number.isFinite(age(r.date)) || age(r.date)<-1 || age(r.date)>(r.kind==='Krypto'?3:7)) throw Error('Kurse nicht aktuell');
-            rank(r); chance(r); return r;
+            rank(r); chance(r); r.region=regionBySymbol[r.name]||r.kind; return r;
           }
           // US-gelistete Instrumente: Tageskerze erst nach regulärem Handel plus Puffer nutzen.
           function stockCutoff(now=new Date()) {
@@ -122,19 +311,22 @@ jobs:
               r.category+' | Risiko: '+r.risk,
               'Kurs '+fmt(r.last)+' '+r.currency+' · Datenstand '+r.date,
               r.consensus?'Analysten: '+fmt(r.consensus.positive)+' % positiv ('+r.consensus.period+')':'Analysten: nicht verfügbar'];
+            lines.push('Technik: '+r.technical+'/100 · Region: '+r.region);
             if(r.delta!=null) lines.push('Chance zum letzten Scan: '+(r.delta>0?'+':'')+r.delta+' Punkte');
             return lines.join('\n');
           }
           function shouldSendStatus({morning,manual,errors,analystErrors,hasTD,hasFH}) {
             return morning || manual || errors>0 || analystErrors>0 || !hasTD || !hasFH;
           }
-          function marketSummary(result) {
+          function marketSummary(result,events=[]) {
             const counts={};
             for(const r of result) counts[r.category]=(counts[r.category]||0)+1;
             const distribution=Object.entries(counts).sort((a,b)=>b[1]-a[1]).map(([k,v])=>k+': '+v).join(' | ');
             const watch=result.filter(r=>r.category!=='Vorsicht').sort((a,b)=>b.chance-a.chance||b.entry-a.entry).slice(0,3);
             const date=new Intl.DateTimeFormat('de-AT',{dateStyle:'short',timeStyle:'short',timeZone:'Europe/Vienna'}).format(new Date());
-            return 'Stand: '+date+' (Wien)\nMarktüberblick: '+distribution+(watch.length?'\nBeobachtungsliste (Modellwerte):\n'+watch.map(r=>r.name+' · Chance '+r.chance+'/100 · Einstieg '+r.entry+'/100').join('\n'):'');
+            const regions={};
+            for(const r of result)regions[r.region]=(regions[r.region]||0)+1;
+            return 'Stand: '+date+' (Wien)\nRegionen (ausgewertet): '+Object.entries(regions).map(([k,v])=>k+' '+v).join(' | ')+'\nMarktüberblick: '+distribution+(watch.length?'\nBeobachtungsliste (Modellwerte):\n'+watch.map(r=>r.name+' · Chance '+r.chance+'/100 · Einstieg '+r.entry+'/100 · Technik '+r.technical+'/100\n  Analysten: '+(r.consensus?fmt(r.consensus.positive)+' % positiv ('+r.consensus.period+')':'nicht verfügbar')+'; News: '+describeNews(events,r.name)).join('\n'):'');
           }
           async function main() {
             if(!env.BOT_TOKEN || !env.CHAT_ID) throw Error('Telegram-Secrets fehlen.');
@@ -144,7 +336,12 @@ jobs:
             }
             try { baseline=JSON.parse(await fs.readFile(stateFile,'utf8')); }
             catch(e) { if(e.code!=='ENOENT') throw Error('Gespeicherter Scanstatus nicht lesbar'); }
-            const assets=env.TD_KEY?universe.concat(extra):[];
+            const news=await readNews();
+            const events=relevantNews(news.articles);
+            const seenNews=baseline.__news && typeof baseline.__news==='object'?baseline.__news:{};
+            const newEvents=events.filter(x=>!seenNews[x.id]);
+            const chosen=env.TD_KEY?newDiscovery(events):[];
+            const assets=env.TD_KEY?registered.concat(chosen):[];
             const result=[]; let errors=0, analystErrors=0;
             let stockOk=0, coinOk=0;
             for(const [symbol,kind] of assets) {
@@ -157,26 +354,42 @@ jobs:
               catch(e){errors++; console.log(name+': '+e.message);}
               await sleep(3000);
             }
-            const coverage='Abdeckung: '+stockOk+'/'+assets.length+' Aktien/ETFs, '+coinOk+'/'+crypto.length+' Krypto; '+errors+' Kursfehler'+(env.FH_KEY?', '+analystErrors+' Analystenfehler':'')+'.'+(!env.TD_KEY?' Twelve-Data-Schlüssel fehlt: nur Krypto.':'')+(!env.FH_KEY?' Finnhub-Schlüssel fehlt: ohne Analystendaten.':'');
+            const coverage='Abdeckung: '+stockOk+'/'+(registered.length+chosen.length)+' Aktien/ETFs (davon '+chosen.length+' zusätzliche Nachrichten-Kandidaten), '+coinOk+'/'+crypto.length+' Krypto; '+errors+' Kursfehler'+(env.FH_KEY?', '+analystErrors+' Analystenfehler':'')+'.'+(!env.TD_KEY?' Twelve-Data-Schlüssel fehlt: nur Krypto.':'')+(!env.FH_KEY?' Finnhub-Schlüssel fehlt: ohne Analystendaten.':'');
             if(!result.length) {
               throw Error('Keine auswertbaren Kurse. '+coverage);
             }
             const alerts=result.filter(r=>qualifies(r,baseline[r.kind+':'+r.name])).sort((a,b)=>b.chance-a.chance||b.entry-a.entry);
             const strongest=alerts.slice(0,8);
             const status=shouldSendStatus({morning:env.MORNING_RUN==='true',manual:env.MANUAL_RUN==='true',errors,analystErrors,hasTD:!!env.TD_KEY,hasFH:!!env.FH_KEY});
-            const warning=errors>0||analystErrors>0||!env.TD_KEY||!env.FH_KEY;
-            const summary=marketSummary(result);
+            const newsWarning=news.statuses.filter(x=>x.ok).length!==4;
+            const warning=errors>0||analystErrors>0||!env.TD_KEY||!env.FH_KEY||newsWarning;
+            const summary=marketSummary(result,events);
+            const digest=newsDigest(news,events,newEvents,result,chosen);
+            const send = async (text) => {
+              // Telegram erlaubt höchstens 4096 Zeichen pro Nachricht. An Zeilen trennen.
+              let chunk='';
+              for(const line of text.split('\n')){
+                if(chunk.length+line.length+1>3800){await telegram(chunk);chunk='';}
+                chunk+=(chunk?'\n':'')+line;
+              }
+              if(chunk)await telegram(chunk);
+            };
             const disclaimer='Tagesdaten, kein Echtzeit-Alarm. Scores sind Modellwerte, keine Gewinnwahrscheinlichkeit oder Kaufempfehlung.';
             if(strongest.length) {
-              await telegram('🔔 TradeRadar-AI | Neue oder stärkere Signale\n\n'+strongest.map(message).join('\n\n')+
+              await send('🔔 TradeRadar-AI | Neue oder stärkere Signale\n\n'+strongest.map(r=>message(r)+'\nNews: '+describeNews(events,r.name)).join('\n\n')+
                 (alerts.length>strongest.length?'\n\nWeitere qualifizierte Signale: '+(alerts.length-strongest.length):'')+
                 '\n\n'+coverage+'\n'+(warning?'⚠️ Datenabdeckung eingeschränkt.\n':'')+summary+'\n\n'+disclaimer);
-            } else if(status) {
-              await telegram((warning?'⚠️':'✅')+' TradeRadar-AI | '+(env.MORNING_RUN==='true'?'Morgenstatus':'Scanstatus')+
+            } else if(status||newsWarning||digest.selected.length) {
+              await send((warning?'⚠️':'✅')+' TradeRadar-AI | '+(env.MORNING_RUN==='true'?'Morgenstatus':'Scanstatus')+
                 '\nKeine neuen qualifizierten Signale.\n'+coverage+'\n'+summary+
                 '\n\nKriterien: Chance ≥70, Einstieg ≥65, keine Vorsicht-Kategorie.\n'+disclaimer);
             }
+            if(strongest.length||status||newsWarning||digest.selected.length){
+              await send('📰 TradeRadar-AI | Nachrichtenradar\n'+digest.text+'\nStichwortfilter, keine Volltextanalyse. Keine Auswirkung auf die Handelsschwelle.');
+            }
             const next={...baseline};
+            next.__news=Object.fromEntries(Object.entries(seenNews).filter(([id,date])=>Number.isFinite(date)&&Date.now()-date<7*86400000));
+            for(const e of digest.selected)next.__news[e.id]=Date.now();
             for(const r of result) {
               const k=r.kind+':'+r.name;
               if(!next[k]||r.date>next[k].date)next[k]={date:r.date,chance:r.chance,entry:r.entry,category:r.category};
@@ -197,6 +410,20 @@ jobs:
             assert(Number.isFinite(row.chance)&&row.chance>=0&&row.chance<=100);
             assert(Number.isFinite(row.entry)&&row.entry>=0&&row.entry<=100);
             assert.equal(universe.length+extra.length,68);
+            assert.equal(registered.length,110);
+            assert.equal(new Set(registered.map(x=>x[0])).size,110);
+            assert.equal(new Set(catalog.map(x=>x[0])).size,catalog.length);
+            assert.equal(classify('Toyota: Gewinnwarnung'),'negatives Stichwort');
+            assert.equal(classify('TSMC: Kursziel angehoben'),'positives Stichwort');
+            assert.equal(classify('Werbung ohne Ereignis'),null);
+            assert(!hasPhrase('Omas Niete','NIO'));
+            const fixture=(title)=>({title,source:'Test',url:'https://example.org/a',date:new Date().toISOString()});
+            const testNews=relevantNews([fixture('BYD: Quartalszahlen'),fixture('XPeng: Gewinnwarnung'),fixture('TSMC: Kursziel angehoben'),fixture('TSMC: Kursziel angehoben')]);
+            assert.equal(testNews.length,3);
+            assert.equal(newDiscovery(testNews)[0][0],'XPEV');
+            assert(testNews.some(x=>x.symbol==='AS:BYD'&&x.kind==='News'));
+            assert.equal(newsDigest({statuses:[]},testNews,testNews,[],[]).selected.length,3);
+            assert(describeNews(testNews,'TSM').includes('positives Stichwort'));
             const normal={morning:false,manual:false,errors:0,analystErrors:0,hasTD:true,hasFH:true};
             assert(!shouldSendStatus(normal));
             assert(shouldSendStatus({...normal,morning:true}));
