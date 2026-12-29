@@ -1,7 +1,8 @@
 name: TradeRadar-AI Telegram
 on:
   schedule:
-    - cron: '17 5 * * *'
+    - cron: '17 5 * * *' # Morgenstatus
+    - cron: '17 22 * * *' # Nach US-Handelsschluss
   workflow_dispatch:
     inputs:
       test_only:
@@ -33,6 +34,7 @@ jobs:
           FH_KEY: ${{ secrets.FINNHUB_API_KEY || secrets.FINNHUB_KEY || secrets.FH_API_KEY || secrets.FH_KEY }}
           TEST_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.test_only == true }}
           MANUAL_RUN: ${{ github.event_name == 'workflow_dispatch' }}
+          MORNING_RUN: ${{ github.event.schedule == '17 5 * * *' }}
         run: |
           node <<'RADAR_JS'
           const fs = require('node:fs/promises');
@@ -74,11 +76,16 @@ jobs:
             if (!Number.isFinite(age(r.date)) || age(r.date)<-1 || age(r.date)>(r.kind==='Krypto'?3:7)) throw Error('Kurse nicht aktuell');
             rank(r); chance(r); return r;
           }
+          // US-gelistete Instrumente: Tageskerze erst nach regulärem Handel plus Puffer nutzen.
+          function stockCutoff(now=new Date()) {
+            const parts=Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',hourCycle:'h23'}).formatToParts(now).map(x=>[x.type,x.value]));
+            return {date:parts.year+'-'+parts.month+'-'+parts.day,includeToday:Number(parts.hour)>=17};
+          }
           async function stock(symbol,kind) {
             const q = new URLSearchParams({symbol,interval:'1day',outputsize:'100',apikey:env.TD_KEY});
             const j = await getJSON('https://api.twelvedata.com/time_series?'+q);
-            const today = new Date().toISOString().slice(0,10);
-            const p = j.values.filter(x=>x.datetime<today).sort((a,b)=>a.datetime.localeCompare(b.datetime));
+            const cutoff=stockCutoff();
+            const p = j.values.filter(x=>x.datetime<cutoff.date || (cutoff.includeToday && x.datetime===cutoff.date)).sort((a,b)=>a.datetime.localeCompare(b.datetime));
             const r = analyze(symbol,kind,p.map(x=>Number(x.close)),p.at(-1)?.datetime);
             addVolume(r,p); r.currency=j.meta?.currency||'';
             if(env.FH_KEY && kind==='Aktie') {
@@ -118,6 +125,17 @@ jobs:
             if(r.delta!=null) lines.push('Chance zum letzten Scan: '+(r.delta>0?'+':'')+r.delta+' Punkte');
             return lines.join('\n');
           }
+          function shouldSendStatus({morning,manual,errors,analystErrors,hasTD,hasFH}) {
+            return morning || manual || errors>0 || analystErrors>0 || !hasTD || !hasFH;
+          }
+          function marketSummary(result) {
+            const counts={};
+            for(const r of result) counts[r.category]=(counts[r.category]||0)+1;
+            const distribution=Object.entries(counts).sort((a,b)=>b[1]-a[1]).map(([k,v])=>k+': '+v).join(' | ');
+            const watch=result.filter(r=>r.category!=='Vorsicht').sort((a,b)=>b.chance-a.chance||b.entry-a.entry).slice(0,3);
+            const date=new Intl.DateTimeFormat('de-AT',{dateStyle:'short',timeStyle:'short',timeZone:'Europe/Vienna'}).format(new Date());
+            return 'Stand: '+date+' (Wien)\nMarktüberblick: '+distribution+(watch.length?'\nBeobachtungsliste (Modellwerte):\n'+watch.map(r=>r.name+' · Chance '+r.chance+'/100 · Einstieg '+r.entry+'/100').join('\n'):'');
+          }
           async function main() {
             if(!env.BOT_TOKEN || !env.CHAT_ID) throw Error('Telegram-Secrets fehlen.');
             if(env.TEST_ONLY==='true') {
@@ -141,17 +159,22 @@ jobs:
             }
             const coverage='Abdeckung: '+stockOk+'/'+assets.length+' Aktien/ETFs, '+coinOk+'/'+crypto.length+' Krypto; '+errors+' Kursfehler'+(env.FH_KEY?', '+analystErrors+' Analystenfehler':'')+'.'+(!env.TD_KEY?' Twelve-Data-Schlüssel fehlt: nur Krypto.':'')+(!env.FH_KEY?' Finnhub-Schlüssel fehlt: ohne Analystendaten.':'');
             if(!result.length) {
-              await telegram('⚠️ TradeRadar-AI: Keine auswertbaren Kurse. '+coverage);
-              throw Error('Alle Kursabrufe fehlgeschlagen.');
+              throw Error('Keine auswertbaren Kurse. '+coverage);
             }
             const alerts=result.filter(r=>qualifies(r,baseline[r.kind+':'+r.name])).sort((a,b)=>b.chance-a.chance||b.entry-a.entry);
             const strongest=alerts.slice(0,8);
+            const status=shouldSendStatus({morning:env.MORNING_RUN==='true',manual:env.MANUAL_RUN==='true',errors,analystErrors,hasTD:!!env.TD_KEY,hasFH:!!env.FH_KEY});
+            const warning=errors>0||analystErrors>0||!env.TD_KEY||!env.FH_KEY;
+            const summary=marketSummary(result);
+            const disclaimer='Tagesdaten, kein Echtzeit-Alarm. Scores sind Modellwerte, keine Gewinnwahrscheinlichkeit oder Kaufempfehlung.';
             if(strongest.length) {
               await telegram('🔔 TradeRadar-AI | Neue oder stärkere Signale\n\n'+strongest.map(message).join('\n\n')+
                 (alerts.length>strongest.length?'\n\nWeitere qualifizierte Signale: '+(alerts.length-strongest.length):'')+
-                '\n\n'+coverage+'\nTagesdaten, kein Echtzeit-Alarm. Scores sind Modellwerte, keine Gewinnwahrscheinlichkeit oder Kaufempfehlung.');
-            } else if(env.MANUAL_RUN==='true' || errors>0 && (errors >= (assets.length+crypto.length)/2)) {
-              await telegram('TradeRadar-AI: Keine neuen qualifizierten Signale. '+coverage+'\nTagesdaten; Kriterien: Chance ≥70, Einstieg ≥65, keine Vorsicht-Kategorie.');
+                '\n\n'+coverage+'\n'+(warning?'⚠️ Datenabdeckung eingeschränkt.\n':'')+summary+'\n\n'+disclaimer);
+            } else if(status) {
+              await telegram((warning?'⚠️':'✅')+' TradeRadar-AI | '+(env.MORNING_RUN==='true'?'Morgenstatus':'Scanstatus')+
+                '\nKeine neuen qualifizierten Signale.\n'+coverage+'\n'+summary+
+                '\n\nKriterien: Chance ≥70, Einstieg ≥65, keine Vorsicht-Kategorie.\n'+disclaimer);
             }
             const next={...baseline};
             for(const r of result) {
@@ -174,6 +197,18 @@ jobs:
             assert(Number.isFinite(row.chance)&&row.chance>=0&&row.chance<=100);
             assert(Number.isFinite(row.entry)&&row.entry>=0&&row.entry<=100);
             assert.equal(universe.length+extra.length,68);
+            const normal={morning:false,manual:false,errors:0,analystErrors:0,hasTD:true,hasFH:true};
+            assert(!shouldSendStatus(normal));
+            assert(shouldSendStatus({...normal,morning:true}));
+            assert(shouldSendStatus({...normal,manual:true}));
+            assert(shouldSendStatus({...normal,errors:1}));
+            assert(shouldSendStatus({...normal,analystErrors:1}));
+            assert(shouldSendStatus({...normal,hasTD:false}));
+            assert(shouldSendStatus({...normal,hasFH:false}));
+            assert(!stockCutoff(new Date('2026-12-29T20:00:00Z')).includeToday);
+            assert(stockCutoff(new Date('2026-12-29T22:17:00Z')).includeToday);
+            assert(stockCutoff(new Date('2026-07-29T22:17:00Z')).includeToday);
+            assert(marketSummary([row]).includes('Beobachtungsliste') || row.category==='Vorsicht');
             console.log('Offline-Tests erfolgreich.');
           } else main().catch(e=>{ console.error('TradeRadar: '+e.message);process.exitCode=1; });
           RADAR_JS
@@ -183,3 +218,23 @@ jobs:
         with:
           path: radar-state.json
           key: traderadar-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Technische Fehler melden
+        if: failure()
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN || secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || secrets.CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          node <<'ERROR_JS'
+          const e=process.env;
+          (async()=>{
+            if(!e.BOT_TOKEN||!e.CHAT_ID) throw Error('Telegram-Secrets fehlen');
+            const r=await fetch('https://api.telegram.org/bot'+e.BOT_TOKEN+'/sendMessage',{
+              method:'POST',headers:{'Content-Type':'application/json'},
+              body:JSON.stringify({chat_id:e.CHAT_ID,text:'⚠️ TradeRadar-AI: Technischer Fehler beim Workflow. Bitte GitHub-Protokoll prüfen: '+e.RUN_URL}),
+              signal:AbortSignal.timeout(20000)
+            });
+            if(!r.ok||!(await r.json()).ok) throw Error('Fehlermeldung nicht zustellbar');
+          })().catch(()=>{console.error('Telegram-Fehlerwarnung nicht zustellbar. GitHub-Protokoll prüfen.');process.exitCode=1;});
+          ERROR_JS
+
